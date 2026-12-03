@@ -130,6 +130,7 @@ def stroka_iz_obekta(feature, legendy, lesnichestvo_num):
     }
 
 
+from qgis.PyQt.QtCore import Qt  # noqa: E402
 from qgis.PyQt.QtWidgets import (  # noqa: E402
     QCheckBox,
     QComboBox,
@@ -137,8 +138,11 @@ from qgis.PyQt.QtWidgets import (  # noqa: E402
     QDialogButtonBox,
     QFormLayout,
     QHeaderView,
+    QGroupBox,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -152,7 +156,9 @@ class PrivyazkaDialog(QDialog):
 
     COL_KV, COL_VD, COL_NOMER, COL_KUDA = range(4)
 
-    def __init__(self, stroki, legendy, base_url, token, parent=None):
+    def __init__(self, stroki, legendy, base_url, token, parent=None, vlozhennye=None):
+        """vlozhennye — по строке таблицы список вложенных выделов
+        (vydel_celikom.najti_vlozhennye); отмеченные галочкой вырезаются из контура."""
         super().__init__(parent)
         self.setWindowTitle("Привязать к делянке")
         self.resize(760, 360)
@@ -172,6 +178,19 @@ class PrivyazkaDialog(QDialog):
             self.table.setItem(row, self.COL_NOMER, QTableWidgetItem(s["nomer"]))
             self.table.setCellWidget(row, self.COL_KUDA, QComboBox())
         layout.addWidget(self.table)
+
+        self.vlozhennye = vlozhennye or [[] for _ in stroki]
+        self.otmecheno = [set() for _ in stroki]  # fid вложенных, которые вырезать, по строкам
+        self.gruppa_vl = QGroupBox("Выдел в выделе: отметьте те, что НЕ нужны — они вырежутся из контура")
+        vl_layout = QVBoxLayout(self.gruppa_vl)
+        self.spisok_vl = QListWidget()
+        self.spisok_vl.setMaximumHeight(110)
+        self.spisok_vl.itemChanged.connect(self._vlozhennyi_izmenen)
+        vl_layout.addWidget(self.spisok_vl)
+        layout.addWidget(self.gruppa_vl)
+        self.gruppa_vl.setVisible(any(self.vlozhennye))
+        self.table.currentCellChanged.connect(lambda row, *_: self._pokazat_vlozhennye(row))
+        self._pokazat_vlozhennye(0)
 
         self.nayti = QPushButton("Найти делянки на этих выделах")
         self.nayti.clicked.connect(self.zagruzit_kandidatov)
@@ -202,6 +221,27 @@ class PrivyazkaDialog(QDialog):
         layout.addWidget(buttons)
 
         self.zagruzit_kandidatov()
+
+    def _pokazat_vlozhennye(self, row):
+        self.spisok_vl.blockSignals(True)
+        self.spisok_vl.clear()
+        if 0 <= row < len(self.vlozhennye):
+            for n in self.vlozhennye[row]:
+                item = QListWidgetItem(n["label"])
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if n["fid"] in self.otmecheno[row] else Qt.Unchecked)
+                item.setData(Qt.UserRole, n["fid"])
+                self.spisok_vl.addItem(item)
+        self.spisok_vl.blockSignals(False)
+        self._tekushaya_stroka = row
+
+    def _vlozhennyi_izmenen(self, item):
+        row = getattr(self, "_tekushaya_stroka", 0)
+        fid = item.data(Qt.UserRole)
+        if item.checkState() == Qt.Checked:
+            self.otmecheno[row].add(fid)
+        else:
+            self.otmecheno[row].discard(fid)
 
     def _text(self, row, col):
         item = self.table.item(row, col)
@@ -242,8 +282,14 @@ class PrivyazkaDialog(QDialog):
                 raise OtmetkaError(f"Строка {row + 1}: не указан квартал.")
             kuda = self.table.cellWidget(row, self.COL_KUDA).currentData()
             vid = s["vid_avto"] if vid_obshiy == IZ_ATRIBUTOV else vid_obshiy
+            geom = s["feature"].geometry()
+            vyrezat = [n["geom"] for n in self.vlozhennye[row] if n["fid"] in self.otmecheno[row]]
+            if vyrezat:
+                from .vydel_celikom import vychest
+
+                geom = vychest(geom, vyrezat)
             body = {
-                "geometry": to_wgs84_geojson(s["feature"].geometry(), layer),
+                "geometry": to_wgs84_geojson(geom, layer),
                 "lesnichestvo_num": s["lesnichestvo_num"] or None,
                 "kvartal": kv,
                 "vydel": vd,
