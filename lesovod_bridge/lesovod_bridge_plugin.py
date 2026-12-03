@@ -4,7 +4,19 @@ from qgis.core import QgsApplication, QgsProject
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction, QInputDialog, QLineEdit, QMenu, QMessageBox, QToolButton
 
-from . import db_reader, granicy, okraska, otmetit_lk, pometki, privyazat_delyanku, publisher, server_layers, settings
+from . import (
+    db_reader,
+    granicy,
+    okraska,
+    otmetit_lk,
+    ploshad_vydela,
+    pometki,
+    privyazat_delyanku,
+    publisher,
+    server_layers,
+    settings,
+    vydel_celikom,
+)
 from .chto_zdes import ChtoZdes
 from . import pokazat_s_saita
 from .export_dialog import ExportDialog
@@ -41,6 +53,8 @@ class LesovodBridgePlugin:
         self.toolbar = None
         self.chto_zdes = None
         self.menu_actions = []
+        self.vydel_tool = None
+        self.vydel_action = None
         _gdal_timeouts()
 
     def _action(self, title, handler, icon=None, tip=None, menu=True):
@@ -128,6 +142,11 @@ class LesovodBridgePlugin:
                                            "(фильтр слоя в проекте, база ГИСлесхоза не меняется). Выключите — увидите все")
         self.pryatat_action.setCheckable(True)
         self.pryatat_action.setChecked(pometki.pryatat())
+        self.vydel_action = self._action(
+            "Отвести выдел целиком…", self.run_otvesti_vydel, _icon("delyanka_kontur.svg"),
+            "Щёлкните по выделу на карте — он станет контуром лесосеки делянки целиком. Если внутри есть "
+            "вложенный выдел, он будет в списке с галочками — отмеченные вырежутся из контура")
+        self.vydel_action.setCheckable(True)
         a_okr_vid = self._action("Раскрасить «Лесосеки» ГИСлесхоза по виду рубки", self.run_okrasit_gisleshoz_vid,
                                  _icon("okraska.svg"))
         a_okr_gruppa = self._action("Раскрасить «Лесосеки» ГИСлесхоза по виду пользования",
@@ -171,6 +190,7 @@ class LesovodBridgePlugin:
         self.toolbar.addAction(a_reload)
         self.toolbar.addSeparator()
 
+        self.toolbar.addAction(self.vydel_action)
         self.toolbar.addAction(a_delyanka)
         self.toolbar.addAction(a_otmetit)
         self._knopka_s_menyu(a_pometit, [a_pometit, a_skrytye, self.pryatat_action],
@@ -213,6 +233,9 @@ class LesovodBridgePlugin:
         for action in self.menu_actions:
             self.iface.removePluginMenu(MENU, action)
         self.menu_actions = []
+        if self.vydel_tool is not None:
+            self.iface.mapCanvas().unsetMapTool(self.vydel_tool)
+            self.vydel_tool = None
         if self.chto_zdes:
             self.chto_zdes.unload()
             self.chto_zdes = None
@@ -517,8 +540,15 @@ class LesovodBridgePlugin:
             return
         legendy = okraska.load_legendy(values["lesovod_base_url"], values["lesovod_token"])
         stroki = [privyazat_delyanku.stroka_iz_obekta(f, legendy, values["lesnichestvo_num"]) for f in features]
+        vlozhennye = [[] for _ in features]
+        try:
+            if layer.id() == ploshad_vydela.sloy_vydelov().id():
+                vlozhennye = [vydel_celikom.najti_vlozhennye(layer, f) for f in features]
+        except ploshad_vydela.PloshadError:
+            pass  # слоя «Выдела» нет — вложенные искать негде
         dialog = privyazat_delyanku.PrivyazkaDialog(stroki, legendy, values["lesovod_base_url"],
-                                                    values["lesovod_token"], self.iface.mainWindow())
+                                                    values["lesovod_token"], self.iface.mainWindow(),
+                                                    vlozhennye=vlozhennye)
         if dialog.exec_() != dialog.Accepted:
             return
         privyazano, novyh, preduprezhdeniya = 0, 0, []
@@ -547,6 +577,33 @@ class LesovodBridgePlugin:
                                 text + ".\n\nПроверьте площадь:\n" + "\n".join(preduprezhdeniya))
         else:
             self.iface.messageBar().pushSuccess("Лесовод-мост", text)
+
+    def run_otvesti_vydel(self, checked=True):
+        """Инструмент «Выдел целиком»: щелчок по выделу -> окно привязки к делянке."""
+        canvas = self.iface.mapCanvas()
+        if not checked:
+            if self.vydel_tool is not None and canvas.mapTool() is self.vydel_tool:
+                canvas.unsetMapTool(self.vydel_tool)
+            return
+        try:
+            ploshad_vydela.sloy_vydelov()
+        except ploshad_vydela.PloshadError as exc:
+            QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+            self.vydel_action.setChecked(False)
+            return
+        if self.vydel_tool is None:
+            self.vydel_tool = vydel_celikom.VydelCelikomTool(canvas)
+            self.vydel_tool.setAction(self.vydel_action)
+            self.vydel_tool.vydel_vybran.connect(self._vydel_vybran)
+        canvas.setMapTool(self.vydel_tool)
+        self.iface.messageBar().pushInfo("Лесовод-мост", "Щёлкните по выделу, который нужно отвести целиком")
+
+    def _vydel_vybran(self, layer, feature):
+        layer.removeSelection()
+        layer.selectByIds([feature.id()])
+        self.iface.setActiveLayer(layer)
+        self.run_privyazat_delyanku()
+        layer.removeSelection()
 
     def run_add_lesokultury(self):
         self._add_server_layer("lesokultury", lesnichestvo_num=self._lesnichestvo())
