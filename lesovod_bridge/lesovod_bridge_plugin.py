@@ -4,8 +4,21 @@ from qgis.core import QgsApplication, QgsProject
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction, QInputDialog, QLineEdit, QMenu, QMessageBox, QToolButton
 
-from . import db_reader, granicy, okraska, otmetit_lk, privyazat_delyanku, publisher, server_layers, settings
+from . import (
+    db_reader,
+    granicy,
+    okraska,
+    otmetit_lk,
+    ploshad_vydela,
+    pometki,
+    privyazat_delyanku,
+    publisher,
+    server_layers,
+    settings,
+    vydel_celikom,
+)
 from .chto_zdes import ChtoZdes
+from . import pokazat_s_saita
 from .export_dialog import ExportDialog
 from .settings_dialog import LesovodBridgeSettingsDialog
 
@@ -40,6 +53,8 @@ class LesovodBridgePlugin:
         self.toolbar = None
         self.chto_zdes = None
         self.menu_actions = []
+        self.vydel_tool = None
+        self.vydel_action = None
         _gdal_timeouts()
 
     def _action(self, title, handler, icon=None, tip=None, menu=True):
@@ -68,6 +83,8 @@ class LesovodBridgePlugin:
 
     def initGui(self):
         self.chto_zdes = ChtoZdes(self.iface)
+        # «Показать в QGIS» с сайта (0.10.0): плагин слушает сервер
+        self.slushatel = pokazat_s_saita.SlushatelSaita(self.chto_zdes)
 
         # --- действия (они же — в меню Модули -> Лесовод-мост) -------------
         self.chto_zdes_action = self._action(
@@ -95,6 +112,15 @@ class LesovodBridgePlugin:
         a_proby = self._action("Пробы лесных культур", self.run_add_proby,
                                QgsApplication.getThemeIcon("/mActionAddPolygon.svg"),
                                "Пробные площади, поставленные с телефона (тех. приёмка, инвентаризация 1-го и 3-го года)")
+        a_sklady = self._action("Склады ЕГАИС с остатками", self.run_add_sklady,
+                                QgsApplication.getThemeIcon("/mActionAddMarker.svg"),
+                                "Склады из ЕГАИС точками: сколько леса лежит, где горит срок вывозки")
+        a_dorogi = self._action("Лесные дороги", self.run_add_dorogi,
+                                QgsApplication.getThemeIcon("/mActionAddPolyline.svg"),
+                                "Дороги, нарисованные мастерами в приложении: тип, кто проедет, длина")
+        a_sledy = self._action("След с телефона", self.run_add_sledy,
+                               QgsApplication.getThemeIcon("/mActionAddPolyline.svg"),
+                               "Где прошёл рабочий за смену — только следы, которые он сам сохранил кнопкой")
         a_otmetit = self._action("Отметить выбранное как лесные культуры…", self.run_otmetit_lk, _icon("otmetit.svg"),
                                  "Выделенные полигоны активного слоя (выдел, лесосека) отметить как участок "
                                  "лесных культур в Лесоводе")
@@ -102,6 +128,25 @@ class LesovodBridgePlugin:
                                   _icon("delyanka_kontur.svg"),
                                   "Выделенные полигоны активного слоя (лесосека, выдел) сделать контуром лесосеки "
                                   "делянки в Лесоводе — уже заведённой на этом выделе или новой")
+        a_pometit = self._action("Скрыть / пометить выделенные лесосеки…", self.run_pometit,
+                                 QgsApplication.getThemeIcon("/mActionHideSelectedLayers.svg"),
+                                 "Выделенные лесосеки (делянки Лесовода, «Лесосеки» ГИСлесхоза, культуры): скрыть с карт "
+                                 "QGIS и телефона, вернуть, отметить «лесные культуры» — чтобы не накладывались слоями")
+        a_skrytye = self._action("Что не показывать на картах…", self.run_skrytye,
+                                 QgsApplication.getThemeIcon("/mActionShowAllLayers.svg"),
+                                 "Правила (закрытые делянки, виды рубок вроде УЗ, старые лесосеки) и список скрытого "
+                                 "с кнопкой «Вернуть»")
+        self.pryatat_action = self._action("Прятать скрытые лесосеки ГИСлесхоза", self.run_pryatat,
+                                           QgsApplication.getThemeIcon("/mActionHideAllLayers.svg"),
+                                           "Включено — скрытые лесосеки не рисуются и в слое «Лесосеки» ГИСлесхоза "
+                                           "(фильтр слоя в проекте, база ГИСлесхоза не меняется). Выключите — увидите все")
+        self.pryatat_action.setCheckable(True)
+        self.pryatat_action.setChecked(pometki.pryatat())
+        self.vydel_action = self._action(
+            "Отвести выдел целиком…", self.run_otvesti_vydel, _icon("delyanka_kontur.svg"),
+            "Щёлкните по выделу на карте — он станет контуром лесосеки делянки целиком. Если внутри есть "
+            "вложенный выдел, он будет в списке с галочками — отмеченные вырежутся из контура")
+        self.vydel_action.setCheckable(True)
         a_okr_vid = self._action("Раскрасить «Лесосеки» ГИСлесхоза по виду рубки", self.run_okrasit_gisleshoz_vid,
                                  _icon("okraska.svg"))
         a_okr_gruppa = self._action("Раскрасить «Лесосеки» ГИСлесхоза по виду пользования",
@@ -139,14 +184,18 @@ class LesovodBridgePlugin:
         self._knopka_s_menyu(a_del_status, [a_del_status, a_del_vid, a_del_gruppa],
                              "Делянки: щелчок — по статусу работ, стрелка — по виду рубки / виду пользования")
         sloi = QAction(_icon("sloi.svg"), "Слои Лесовода", self.iface.mainWindow())
-        self._knopka_s_menyu(sloi, [a_kultury, a_del_status, a_del_vid, a_del_gruppa, a_proby, a_metki, a_tracks],
+        self._knopka_s_menyu(sloi, [a_kultury, a_del_status, a_del_vid, a_del_gruppa, a_proby, a_sklady, a_dorogi, a_metki, a_tracks, a_sledy],
                              "Слои Лесовода: культуры, делянки, пробы, метки рабочих, обмеры с телефона",
                              QToolButton.InstantPopup)
         self.toolbar.addAction(a_reload)
         self.toolbar.addSeparator()
 
+        self.toolbar.addAction(self.vydel_action)
         self.toolbar.addAction(a_delyanka)
         self.toolbar.addAction(a_otmetit)
+        self._knopka_s_menyu(a_pometit, [a_pometit, a_skrytye, self.pryatat_action],
+                             "Скрыть выделенные лесосеки с карт / пометить «лесные культуры»; стрелка — что не "
+                             "показывать и вернуть скрытое")
         self._knopka_s_menyu(a_okr_vid, [a_okr_vid, a_okr_gruppa],
                              "Раскрасить «Лесосеки» ГИСлесхоза: по виду рубки / по виду пользования")
         self.toolbar.addSeparator()
@@ -156,10 +205,27 @@ class LesovodBridgePlugin:
         self.toolbar.addAction(a_export)
         self.toolbar.addAction(a_settings)
 
+        a_slushat = self._action("Показывать в QGIS то, что выбрали на сайте", self.run_slushat, None,
+                                 "Кнопка «🗺 Показать в QGIS» у делянки, культур и выдела на сайте приближает "
+                                 "эту карту. Снимите галочку, чтобы сайт не двигал карту")
+        a_slushat.setCheckable(True)
+        a_slushat.setChecked(pokazat_s_saita.vklyucheno())
+        self.slushatel.start()
+
         QgsProject.instance().readProject.connect(self._proekt_otkryt)
         self._proekt_otkryt()
 
+    def run_slushat(self, checked):
+        pokazat_s_saita.zapomnit(checked)
+        if checked:
+            self.slushatel.start()
+        else:
+            self.slushatel.stop()
+
     def unload(self):
+        if getattr(self, "slushatel", None):
+            self.slushatel.stop()
+            self.slushatel = None
         try:
             QgsProject.instance().readProject.disconnect(self._proekt_otkryt)
         except (TypeError, RuntimeError):
@@ -167,6 +233,9 @@ class LesovodBridgePlugin:
         for action in self.menu_actions:
             self.iface.removePluginMenu(MENU, action)
         self.menu_actions = []
+        if self.vydel_tool is not None:
+            self.iface.mapCanvas().unsetMapTool(self.vydel_tool)
+            self.vydel_tool = None
         if self.chto_zdes:
             self.chto_zdes.unload()
             self.chto_zdes = None
@@ -471,8 +540,15 @@ class LesovodBridgePlugin:
             return
         legendy = okraska.load_legendy(values["lesovod_base_url"], values["lesovod_token"])
         stroki = [privyazat_delyanku.stroka_iz_obekta(f, legendy, values["lesnichestvo_num"]) for f in features]
+        vlozhennye = [[] for _ in features]
+        try:
+            if layer.id() == ploshad_vydela.sloy_vydelov().id():
+                vlozhennye = [vydel_celikom.najti_vlozhennye(layer, f) for f in features]
+        except ploshad_vydela.PloshadError:
+            pass  # слоя «Выдела» нет — вложенные искать негде
         dialog = privyazat_delyanku.PrivyazkaDialog(stroki, legendy, values["lesovod_base_url"],
-                                                    values["lesovod_token"], self.iface.mainWindow())
+                                                    values["lesovod_token"], self.iface.mainWindow(),
+                                                    vlozhennye=vlozhennye)
         if dialog.exec_() != dialog.Accepted:
             return
         privyazano, novyh, preduprezhdeniya = 0, 0, []
@@ -502,6 +578,33 @@ class LesovodBridgePlugin:
         else:
             self.iface.messageBar().pushSuccess("Лесовод-мост", text)
 
+    def run_otvesti_vydel(self, checked=True):
+        """Инструмент «Выдел целиком»: щелчок по выделу -> окно привязки к делянке."""
+        canvas = self.iface.mapCanvas()
+        if not checked:
+            if self.vydel_tool is not None and canvas.mapTool() is self.vydel_tool:
+                canvas.unsetMapTool(self.vydel_tool)
+            return
+        try:
+            ploshad_vydela.sloy_vydelov()
+        except ploshad_vydela.PloshadError as exc:
+            QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+            self.vydel_action.setChecked(False)
+            return
+        if self.vydel_tool is None:
+            self.vydel_tool = vydel_celikom.VydelCelikomTool(canvas)
+            self.vydel_tool.setAction(self.vydel_action)
+            self.vydel_tool.vydel_vybran.connect(self._vydel_vybran)
+        canvas.setMapTool(self.vydel_tool)
+        self.iface.messageBar().pushInfo("Лесовод-мост", "Щёлкните по выделу, который нужно отвести целиком")
+
+    def _vydel_vybran(self, layer, feature):
+        layer.removeSelection()
+        layer.selectByIds([feature.id()])
+        self.iface.setActiveLayer(layer)
+        self.run_privyazat_delyanku()
+        layer.removeSelection()
+
     def run_add_lesokultury(self):
         self._add_server_layer("lesokultury", lesnichestvo_num=self._lesnichestvo())
 
@@ -510,6 +613,15 @@ class LesovodBridgePlugin:
 
     def run_add_proby(self):
         self._add_server_layer("proby")
+
+    def run_add_sklady(self):
+        self._add_server_layer("sklady_egais")
+
+    def run_add_dorogi(self):
+        self._add_server_layer("dorogi")
+
+    def run_add_sledy(self):
+        self._add_server_layer("sledy")
 
     def _obnovit_sloi(self, tiho=False):
         """Перекачать слои Лесовода в фоне. tiho — без сообщения «начал»."""
@@ -531,9 +643,93 @@ class LesovodBridgePlugin:
 
     def run_reload(self):
         self._obnovit_sloi()
+        self._pometki_v_fone(tiho=True)
+
+    # ------------------------------------------- пометки лесосек (0.13.0) ---
+
+    def _pometki_v_fone(self, tiho=False):
+        """Скачать пометки и применить к слою «Лесосеки» ГИСлесхоза (фильтр
+        скрытых + накладка «🌲 Лесосеки на культурах»)."""
+        if not any(pometki.eto_gisleshoz(lr) for lr in okraska.gisleshoz_lesoseki_layers()):
+            return
+        values = settings.load()
+        if not values["lesovod_base_url"] or not values["lesovod_token"]:
+            return
+
+        def gotovo(dannye, legendy, oshibka):
+            if oshibka:
+                if not tiho:
+                    self.iface.messageBar().pushWarning("Лесовод-мост", f"Пометки лесосек не загружены: {oshibka}")
+                return
+            try:
+                itog = pometki.obnovit_gisleshoz(dannye, legendy, pometki.pryatat())
+            except Exception as exc:  # noqa: BLE001 — показать, а не уронить QGIS
+                self.iface.messageBar().pushWarning("Лесовод-мост", f"Не удалось применить пометки: {exc}")
+                return
+            if itog and not tiho:
+                text = "; ".join(f"«{n}»: скрыто {s}, на культурах {k}" for n, s, k in itog)
+                self.iface.messageBar().pushSuccess("Лесовод-мост", text)
+
+        pometki.zagruzit_v_fone(values["lesovod_base_url"], values["lesovod_token"], gotovo)
+
+    def run_pometit(self):
+        layer = self.iface.activeLayer()
+        try:
+            istochnik, klyuchi, opisaniya = pometki.vybrannye(layer)
+        except pometki.PometkiError as exc:
+            QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+            return
+        nazvaniya = [n for n, _b in pometki.DEYSTVIYA]
+        chto, ok = QInputDialog.getItem(
+            self.iface.mainWindow(), "Лесовод-мост",
+            f"Выделено лесосек: {len(klyuchi)} (слой «{layer.name()}»).\nЧто сделать?", nazvaniya, 0, False)
+        if not ok:
+            return
+        body = {"istochnik": istochnik, "klyuchi": klyuchi, "opisaniya": opisaniya,
+                **dict(pometki.DEYSTVIYA)[chto]}
+        values = settings.load()
+        try:
+            result = pometki.otpravit(values["lesovod_base_url"], values["lesovod_token"], body)
+        except pometki.PometkiError as exc:
+            QMessageBox.critical(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+            return
+        layer.removeSelection()
+        self._obnovit_sloi(tiho=True)
+        self._pometki_v_fone(tiho=True)
+        self.iface.messageBar().pushSuccess(
+            "Лесовод-мост", f"{chto}: {result.get('izmeneno', len(klyuchi))} — в QGIS и в телефоне (после обновления карты)")
+
+    def run_skrytye(self):
+        values = settings.load()
+        try:
+            dannye = pometki.zagruzit(values["lesovod_base_url"], values["lesovod_token"], svezhie=True)
+        except pometki.PometkiError as exc:
+            QMessageBox.critical(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+            return
+        dialog = pometki.SkrytyeDialog(dannye, values["lesovod_base_url"], values["lesovod_token"],
+                                       self.iface.mainWindow())
+        dialog.exec_()
+        if dialog.izmeneno:
+            self._obnovit_sloi(tiho=True)
+            self._pometki_v_fone()
+
+    def run_pryatat(self, checked):
+        pometki.zapomnit_pryatat(checked)
+        if checked:
+            self._pometki_v_fone()
+        else:
+            for layer in okraska.gisleshoz_lesoseki_layers():
+                if pometki.eto_gisleshoz(layer):
+                    pometki.snyat_s_gisleshoz(layer)
+            self._pometki_v_fone(tiho=True)
+            self.iface.messageBar().pushInfo("Лесовод-мост", "Лесосеки ГИСлесхоза показаны все, включая скрытые")
 
     def _proekt_otkryt(self, *_args):
         """Проект со слоями старой версии (подключены прямо к URL — из-за этого
         QGIS и вис) или с потерянной локальной копией — перевести на копию."""
         if server_layers.nuzhno_perevesti():
             self._obnovit_sloi(tiho=True)
+        # слой ГИСлесхоза мог прийти без нашего фильтра — применить пометки в фоне
+        from qgis.PyQt.QtCore import QTimer
+
+        QTimer.singleShot(1500, lambda: self._pometki_v_fone(tiho=True))
