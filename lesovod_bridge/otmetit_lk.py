@@ -64,11 +64,16 @@ def vybrannye(layer):
     return features
 
 
-def to_wgs84_geojson(geometry, layer):
+def to_wgs84_geometry(geometry, layer):
+    """Копия геометрии в EPSG:4326 (для режима «только QGIS» — без JSON)."""
     geom = QgsGeometry(geometry)
     transform = QgsCoordinateTransform(layer.crs(), QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
     geom.transform(transform)
-    return json.loads(geom.asJson(7))
+    return geom
+
+
+def to_wgs84_geojson(geometry, layer):
+    return json.loads(to_wgs84_geometry(geometry, layer).asJson(7))
 
 
 class OtmetkaDialog(QDialog):

@@ -20,7 +20,15 @@ from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 
-from .otmetit_lk import KV_FIELDS, LCH_FIELDS, VD_FIELDS, OtmetkaError, _attr, to_wgs84_geojson
+from .otmetit_lk import (
+    KV_FIELDS,
+    LCH_FIELDS,
+    VD_FIELDS,
+    OtmetkaError,
+    _attr,
+    to_wgs84_geojson,
+    to_wgs84_geometry,
+)
 
 CUTTING_FIELDS = ("cuttingtyp",)
 NOMER_FIELDS = ("num", "lesoseka_nomer", "nomer")
@@ -130,6 +138,7 @@ def stroka_iz_obekta(feature, legendy, lesnichestvo_num):
     }
 
 
+from qgis.PyQt.QtCore import Qt  # noqa: E402
 from qgis.PyQt.QtWidgets import (  # noqa: E402
     QCheckBox,
     QComboBox,
@@ -137,8 +146,11 @@ from qgis.PyQt.QtWidgets import (  # noqa: E402
     QDialogButtonBox,
     QFormLayout,
     QHeaderView,
+    QGroupBox,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -152,16 +164,25 @@ class PrivyazkaDialog(QDialog):
 
     COL_KV, COL_VD, COL_NOMER, COL_KUDA = range(4)
 
-    def __init__(self, stroki, legendy, base_url, token, parent=None):
+    def __init__(self, stroki, legendy, base_url, token, parent=None, vlozhennye=None, lokalno=False):
+        """vlozhennye — по строке таблицы список вложенных выделов
+        (vydel_celikom.najti_vlozhennye); отмеченные галочкой вырезаются из контура.
+        lokalno — режим «только QGIS»: сервер не опрашивается, делянки только новые."""
         super().__init__(parent)
-        self.setWindowTitle("Привязать к делянке")
+        self.lokalno = lokalno
+        self.setWindowTitle("Создать делянку (только QGIS)" if lokalno else "Привязать к делянке")
         self.resize(760, 360)
         self.stroki = stroki
         self.base_url, self.token = base_url, token
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(
-            f"Выделено полигонов: {len(stroki)}. Каждый станет контуром лесосеки — у уже заведённой "
-            "делянки на этом выделе или у новой. Квартал и выдел можно поправить, затем «Найти делянки»."))
+        if lokalno:
+            layout.addWidget(QLabel(
+                f"Выделено полигонов: {len(stroki)}. Каждый станет делянкой в слое «Мои делянки (QGIS)». "
+                "В Лесовод ничего не отправляется. Квартал и выдел можно поправить."))
+        else:
+            layout.addWidget(QLabel(
+                f"Выделено полигонов: {len(stroki)}. Каждый станет контуром лесосеки — у уже заведённой "
+                "делянки на этом выделе или у новой. Квартал и выдел можно поправить, затем «Найти делянки»."))
 
         self.table = QTableWidget(len(stroki), 4)
         self.table.setHorizontalHeaderLabels(["Квартал", "Выдел", "№ лесосеки", "Куда"])
@@ -173,8 +194,22 @@ class PrivyazkaDialog(QDialog):
             self.table.setCellWidget(row, self.COL_KUDA, QComboBox())
         layout.addWidget(self.table)
 
+        self.vlozhennye = vlozhennye or [[] for _ in stroki]
+        self.otmecheno = [set() for _ in stroki]  # fid вложенных, которые вырезать, по строкам
+        self.gruppa_vl = QGroupBox("Выдел в выделе: отметьте те, что НЕ нужны — они вырежутся из контура")
+        vl_layout = QVBoxLayout(self.gruppa_vl)
+        self.spisok_vl = QListWidget()
+        self.spisok_vl.setMaximumHeight(110)
+        self.spisok_vl.itemChanged.connect(self._vlozhennyi_izmenen)
+        vl_layout.addWidget(self.spisok_vl)
+        layout.addWidget(self.gruppa_vl)
+        self.gruppa_vl.setVisible(any(self.vlozhennye))
+        self.table.currentCellChanged.connect(lambda row, *_: self._pokazat_vlozhennye(row))
+        self._pokazat_vlozhennye(0)
+
         self.nayti = QPushButton("Найти делянки на этих выделах")
         self.nayti.clicked.connect(self.zagruzit_kandidatov)
+        self.nayti.setVisible(not lokalno)
         layout.addWidget(self.nayti)
         self.oshibka = QLabel("")
         self.oshibka.setWordWrap(True)
@@ -188,7 +223,7 @@ class PrivyazkaDialog(QDialog):
                 self.vid.addItem(f"{v['kod']} — {v['label']}", v["kod"])
         form.addRow("Вид рубки (новым и тем, где не указан)", self.vid)
         self.nazvanie = QLineEdit()
-        self.nazvanie.setPlaceholderText("по умолчанию «кв. 35 выд. 12 (QGIS)»")
+        self.nazvanie.setPlaceholderText("по умолчанию «кв. 35 выд. 12»" if lokalno else "по умолчанию «кв. 35 выд. 12 (QGIS)»")
         form.addRow("Название новой делянки", self.nazvanie)
         self.odnoy = QCheckBox("Новые — одной делянкой (каждый полигон — её выдел)")
         self.odnoy.setVisible(len(stroki) > 1)
@@ -196,18 +231,45 @@ class PrivyazkaDialog(QDialog):
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Привязать")
+        buttons.button(QDialogButtonBox.Ok).setText("Создать" if lokalno else "Привязать")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
         self.zagruzit_kandidatov()
 
+    def _pokazat_vlozhennye(self, row):
+        self.spisok_vl.blockSignals(True)
+        self.spisok_vl.clear()
+        if 0 <= row < len(self.vlozhennye):
+            for n in self.vlozhennye[row]:
+                item = QListWidgetItem(n["label"])
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if n["fid"] in self.otmecheno[row] else Qt.Unchecked)
+                item.setData(Qt.UserRole, n["fid"])
+                self.spisok_vl.addItem(item)
+        self.spisok_vl.blockSignals(False)
+        self._tekushaya_stroka = row
+
+    def _vlozhennyi_izmenen(self, item):
+        row = getattr(self, "_tekushaya_stroka", 0)
+        fid = item.data(Qt.UserRole)
+        if item.checkState() == Qt.Checked:
+            self.otmecheno[row].add(fid)
+        else:
+            self.otmecheno[row].discard(fid)
+
     def _text(self, row, col):
         item = self.table.item(row, col)
         return item.text().strip() if item else ""
 
     def zagruzit_kandidatov(self):
+        if self.lokalno:  # только QGIS: сервер не спрашиваем, каждый полигон — новая делянка
+            for row in range(len(self.stroki)):
+                combo = self.table.cellWidget(row, self.COL_KUDA)
+                combo.clear()
+                combo.addItem("Новая делянка (в QGIS)", NOVAYA)
+            return
         oshibki, uzhe, net_svyazi = [], {}, False
         for row, s in enumerate(self.stroki):
             combo = self.table.cellWidget(row, self.COL_KUDA)
@@ -242,8 +304,14 @@ class PrivyazkaDialog(QDialog):
                 raise OtmetkaError(f"Строка {row + 1}: не указан квартал.")
             kuda = self.table.cellWidget(row, self.COL_KUDA).currentData()
             vid = s["vid_avto"] if vid_obshiy == IZ_ATRIBUTOV else vid_obshiy
+            geom = s["feature"].geometry()
+            vyrezat = [n["geom"] for n in self.vlozhennye[row] if n["fid"] in self.otmecheno[row]]
+            if vyrezat:
+                from .vydel_celikom import vychest
+
+                geom = vychest(geom, vyrezat)
             body = {
-                "geometry": to_wgs84_geojson(s["feature"].geometry(), layer),
+                "geometry": to_wgs84_geometry(geom, layer) if self.lokalno else to_wgs84_geojson(geom, layer),
                 "lesnichestvo_num": s["lesnichestvo_num"] or None,
                 "kvartal": kv,
                 "vydel": vd,
