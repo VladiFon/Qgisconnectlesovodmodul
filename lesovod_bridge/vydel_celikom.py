@@ -1,29 +1,18 @@
 """
-«Отвести выдел целиком» и вырезание вложенных выделов.
+Вложенные выдела при привязке контура к делянке.
 
-1. Инструмент «Выдел целиком»: щёлкаете по выделу на карте — он выделяется на
-   слое «Выдела» ГИСлесхоза, и открывается обычное окно «Привязать к делянке»
-   (новая делянка или уже заведённая на этом выделе), только контур — весь выдел.
-   Если под курсором несколько выделов (выдел в выделе), берётся самый маленький
-   из тех, что содержат точку: чтобы взять внешний, щёлкните в его части,
-   где вложенного нет.
+В ГИСлесхозе выдел внутри выдела — это отдельный полигон, лежащий поверх большого (у большого
+дырки нет). В окне «Привязать к делянке» для таких выделов показывается список с галочками:
+что отмечено — вырезается из контура (получается полигон с дыркой), площадь считается уже без них.
 
-2. Вложенные выдела. В ГИСлесхозе выдел внутри выдела — это отдельный полигон,
-   лежащий поверх большого (у большого дырки нет). Целый выдел отводился бы
-   вместе с ним. В окне привязки теперь есть список таких выделов с галочками:
-   что отмечено — вырезается из контура (получается полигон с дыркой),
-   площадь считается уже без них.
-
-Ничего не меняет в базе ГИСлесхоза — только считает контур и отправляет его
-в Лесовод тем же запросом, что и «Привязать выбранное к делянке».
+Сам отвод делянок (в том числе «выдел целиком») делает модуль ГИСлесхоз, не этот плагин.
+Ничего не меняет в базе ГИСлесхоза.
 """
 
-from qgis.core import QgsFeatureRequest, QgsGeometry, QgsPointXY, QgsRectangle, QgsWkbTypes
-from qgis.gui import QgsMapToolEmitPoint
-from qgis.PyQt.QtCore import Qt, pyqtSignal
+from qgis.core import QgsFeatureRequest, QgsGeometry, QgsWkbTypes
 
 from .otmetit_lk import KV_FIELDS, VD_FIELDS, OtmetkaError, _attr
-from .ploshad_vydela import PloshadError, _ispravit, sloy_vydelov
+from .ploshad_vydela import _ispravit
 
 MIN_DOLYA = 0.5   # доля вложенного полигона, лежащая внутри большого, чтобы считать его вложенным
 MIN_GA = 0.0001   # обрезки меньше этого после вычитания — мусор от неточных границ
@@ -81,34 +70,3 @@ def vychest(geom, vlozhennye_geoms):
         raise OtmetkaError("После вырезания вложенных выделов от контура ничего не осталось — "
                            "снимите часть галочек.")
     return result
-
-
-class VydelCelikomTool(QgsMapToolEmitPoint):
-    """Щелчок по выделу -> signal(layer, feature)."""
-
-    vydel_vybran = pyqtSignal(object, object)
-
-    def __init__(self, canvas):
-        super().__init__(canvas)
-        self.canvas = canvas
-        self.setCursor(Qt.CrossCursor)
-
-    def canvasReleaseEvent(self, event):
-        try:
-            layer = sloy_vydelov()
-        except PloshadError as exc:
-            self.canvas.window().statusBar().showMessage(str(exc), 8000)
-            return
-        pt = self.toLayerCoordinates(layer, self.toMapCoordinates(event.pos()))
-        tol = self.canvas.mapUnitsPerPixel() * 2
-        rect = QgsRectangle(pt.x() - tol, pt.y() - tol, pt.x() + tol, pt.y() + tol)
-        tochka = QgsGeometry.fromPointXY(QgsPointXY(pt))
-        luchshiy, luchshaya_ploshad = None, None
-        for f in layer.getFeatures(QgsFeatureRequest().setFilterRect(rect)):
-            if not f.hasGeometry() or not f.geometry().intersects(tochka):
-                continue
-            a = f.geometry().area()
-            if luchshiy is None or a < luchshaya_ploshad:
-                luchshiy, luchshaya_ploshad = f, a
-        if luchshiy is not None:
-            self.vydel_vybran.emit(layer, luchshiy)

@@ -250,8 +250,8 @@ def vybrannye(layer):
 
 
 DEYSTVIYA = [
-    ("Скрыть с карт (QGIS и телефон)", {"skryta": True}),
-    ("Вернуть на карты", {"skryta": False}),
+    ("В архив (убрать с карт QGIS и телефона)", {"skryta": True}),
+    ("Вернуть из архива на карты", {"skryta": False}),
     ("🌲 Это лесные культуры", {"lesokultury": "da"}),
     ("Это НЕ лесные культуры", {"lesokultury": "net"}),
     ("Лесные культуры — определять само (по выделу)", {"lesokultury": "avto"}),

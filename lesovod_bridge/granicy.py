@@ -79,11 +79,18 @@ class GranicyDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Кварталы и выделы → Лесовод")
+        self.setMinimumWidth(520)
         form = QFormLayout(self)
-        form.addRow(QLabel(
-            "Границы кварталов и выделов для живой карты на сайте и в телефонах.\n"
-            "Сервер заменит только те лесничества, что есть в слое, остальные не тронет;\n"
-            "старые файлы останутся на сервере копией. Перед отправкой покажу, что уходит."))
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        opisanie = QLabel(
+            "Границы кварталов и выделов для живой карты на сайте и в телефонах. "
+            "Сервер заменит только те лесничества, что есть в слое, остальные не тронет; "
+            "старые файлы останутся на сервере копией. Перед отправкой покажу, что уходит.")
+        opisanie.setWordWrap(True)
+        opisanie.setStyleSheet("QLabel { border: 1px solid palette(mid); border-left: 4px solid #589632; "
+                               "border-radius: 3px; background: palette(base); padding: 6px 8px; }")
+        form.addRow(opisanie)
         filtr = getattr(QgsMapLayerProxyModel, "PolygonLayer")
         self.vybor = {}
         for sloy, (podpis, slova, _vd) in SLOI.items():

@@ -1,10 +1,11 @@
 import os
 
-from qgis.core import Qgis, QgsApplication, QgsProject
-from qgis.PyQt.QtCore import QTimer
+from qgis.core import Qgis, QgsApplication, QgsProject, QgsVectorLayer
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import (
     QAction,
+    QActionGroup,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -19,16 +20,18 @@ from qgis.PyQt.QtWidgets import (
 from . import (
     db_reader,
     granicy,
-    lokalnye,
     okraska,
     otmetit_lk,
     ploshad_vydela,
     pometki,
+    panel,
     privyazat_delyanku,
     publisher,
+    rabochee_mesto,
     server_layers,
     settings,
     skryt_klikom,
+    tema,
     vydel_celikom,
 )
 from .chto_zdes import ChtoZdes
@@ -37,6 +40,11 @@ from .export_dialog import ExportDialog
 from .settings_dialog import LesovodBridgeSettingsDialog
 
 MENU = "Лесовод-мост"
+
+try:  # строка поиска QGIS с крестиком «очистить»
+    from qgis.gui import QgsFilterLineEdit as _PoleVvoda
+except ImportError:  # pragma: no cover
+    _PoleVvoda = QLineEdit
 
 
 def _gdal_timeouts():
@@ -66,9 +74,8 @@ class LesovodBridgePlugin:
         self.iface = iface
         self.toolbar = None
         self.chto_zdes = None
-        self.menu_actions = []
-        self.vydel_tool = None
-        self.vydel_action = None
+        self.menu_root = None
+        self.panel = None
         self.skryt_tool = None
         self.skryt_action = None
         self.poslednee_skrytie = []
@@ -80,10 +87,7 @@ class LesovodBridgePlugin:
         if tip:
             action.setToolTip(tip)
             action.setStatusTip(tip)
-        if menu:
-            self.iface.addPluginToMenu(MENU, action)
-            self.menu_actions.append(action)
-        return action
+        return action  # в меню и на панель действия расставляет initGui по разделам
 
     def _knopka_s_menyu(self, default, actions, tip, popup=QToolButton.MenuButtonPopup):
         """Кнопка панели: щелчок — основное действие, стрелка — остальные."""
@@ -143,46 +147,35 @@ class LesovodBridgePlugin:
                                  "лесных культур в Лесоводе")
         a_delyanka = self._action("Привязать выбранное к делянке…", self.run_privyazat_delyanku,
                                   _icon("delyanka_kontur.svg"),
-                                  "Выделенные полигоны активного слоя (лесосека, выдел) сделать делянкой. В режиме "
-                                  "«Только QGIS» (по умолчанию) делянка сохраняется в слое «Мои делянки (QGIS)» и "
-                                  "в Лесовод не уходит; стрелка — переключатель режима")
-        self.tolko_action = self._action("Только QGIS (в Лесовод не отправлять)", self.run_tolko_qgis, None,
-                                         "Включено: «Привязать к делянке» и «Отвести выдел целиком» создают делянки "
-                                         "только в QGIS, в слое «Мои делянки (QGIS)». Выключено: контур уходит в Лесовод")
-        self.tolko_action.setCheckable(True)
-        self.tolko_action.setChecked(lokalnye.tolko_qgis())
-        a_arhiv = self._action("Архив делянок…", self.run_arhiv, _icon("arhiv.svg"),
-                               "Отправить свои делянки (слой «Мои делянки (QGIS)») в архив — они пропадут с карты, "
-                               "но не удалятся, — или вернуть из архива. Выделенные на карте делянки отмечены сразу")
-        a_pometit = self._action("Скрыть / пометить выделенные лесосеки…", self.run_pometit,
+                                  "Выделенные полигоны активного слоя (лесосека, выдел) привязать как контур к делянке "
+                                  "в Лесоводе (новой или уже заведённой). Сам отвод делянок — в модуле ГИСлесхоз")
+        a_arhiv = self._action("Архив…", self.run_arhiv_edinyy, _icon("arhiv.svg"),
+                               "Убрать с карты, не удаляя: выделены лесосеки ГИСлесхоза или делянки Лесовода — уйдут "
+                               "в архив сразу (с карт QGIS и телефона); ничего не выделено — откроется список архива "
+                               "с кнопкой «Вернуть»")
+        a_pometit = self._action("Лесосеки: в архив / лесные культуры…", self.run_pometit,
                                  QgsApplication.getThemeIcon("/mActionHideSelectedLayers.svg"),
                                  "Выделенные лесосеки (делянки Лесовода, «Лесосеки» ГИСлесхоза, культуры): скрыть с карт "
                                  "QGIS и телефона, вернуть, отметить «лесные культуры» — чтобы не накладывались слоями")
-        a_skrytye = self._action("Что не показывать на картах…", self.run_skrytye,
+        a_skrytye = self._action("Архив лесосек и правила…", self.run_skrytye,
                                  QgsApplication.getThemeIcon("/mActionShowAllLayers.svg"),
                                  "Правила (закрытые делянки, виды рубок вроде УЗ, старые лесосеки) и список скрытого "
                                  "с кнопкой «Вернуть»")
         self.skryt_action = self._action(
-            "Скрыть лесосеку кликом", self.run_skryt_klikom,
+            "В архив кликом по лесосеке", self.run_skryt_klikom,
             QgsApplication.getThemeIcon("/mActionHideSelectedLayers.svg"),
             "Включите и щёлкните по лесосеке (ГИСлесхоз, делянка Лесовода, культуры) — она сразу скроется с карт "
             "QGIS и телефона, без окон. Правый клик — выключить. Вернуть — кнопкой «Вернуть» внизу")
         self.skryt_action.setCheckable(True)
-        a_vernut = self._action("Вернуть последнее скрытие", self.run_vernut_poslednee,
+        a_vernut = self._action("Вернуть последнее из архива", self.run_vernut_poslednee,
                                 QgsApplication.getThemeIcon("/mActionUndo.svg"),
                                 "Вернуть на карты лесосеки, скрытые последним щелчком инструмента «Скрыть лесосеку кликом»")
-        self.pryatat_action = self._action("Прятать скрытые лесосеки ГИСлесхоза", self.run_pryatat,
+        self.pryatat_action = self._action("Прятать архивные лесосеки ГИСлесхоза", self.run_pryatat,
                                            QgsApplication.getThemeIcon("/mActionHideAllLayers.svg"),
                                            "Включено — скрытые лесосеки не рисуются и в слое «Лесосеки» ГИСлесхоза "
                                            "(фильтр слоя в проекте, база ГИСлесхоза не меняется). Выключите — увидите все")
         self.pryatat_action.setCheckable(True)
         self.pryatat_action.setChecked(pometki.pryatat())
-        self.vydel_action = self._action(
-            "Отвести выдел целиком…", self.run_otvesti_vydel, _icon("delyanka_kontur.svg"),
-            "Щёлкните по выделу на карте — он станет делянкой целиком (в режиме «Только QGIS» — в слое «Мои "
-            "делянки (QGIS)»). Если внутри есть вложенный выдел, он будет в списке с галочками — отмеченные "
-            "вырежутся из контура")
-        self.vydel_action.setCheckable(True)
         a_okr_vid = self._action("Раскрасить «Лесосеки» ГИСлесхоза по виду рубки", self.run_okrasit_gisleshoz_vid,
                                  _icon("okraska.svg"))
         a_okr_gruppa = self._action("Раскрасить «Лесосеки» ГИСлесхоза по виду пользования",
@@ -200,14 +193,102 @@ class LesovodBridgePlugin:
         a_settings = self._action("Настройки Лесовод-моста…", self.run_settings,
                                   QgsApplication.getThemeIcon("/mActionOptions.svg"))
 
-        # --- панель инструментов -------------------------------------------
+        a_slushat = self._action("Показывать в QGIS то, что выбрали на сайте", self.run_slushat, None,
+                                 "Кнопка «🗺 Показать в QGIS» у делянки, культур и выдела на сайте приближает "
+                                 "эту карту. Снимите галочку, чтобы сайт не двигал карту")
+        a_slushat.setCheckable(True)
+        a_slushat.setChecked(pokazat_s_saita.vklyucheno())
+        self.slushatel.start()
+
+        # --- «Вид QGIS» (0.17.0) -------------------------------------------
+        self.vid_action = self._action(
+            "Рабочий вид (убрать лишнее)", self.run_rabochiy_vid, QgsApplication.getThemeIcon("/mActionOptions.svg"),
+            "Спрятать панели и меню QGIS, которыми лесничий не пользуется (растр, базы данных, веб, браузер, "
+            "стили слоя…). Нажмите ещё раз — всё вернётся. Данные и проекты не меняются")
+        self.vid_action.setCheckable(True)
+        self.vid_action.setChecked(rabochee_mesto.vklyuchen())
+        a_poryadok = self._action("Навести порядок в слоях (группы)", self.run_poryadok_sloev, None,
+                                  "Разложить слои проекта по группам «Мои делянки», «Лесовод (сервер)», «ГИСлесхоз». "
+                                  "Слои не удаляются и не переименовываются")
+        self.vid_start_action = self._action("Включать рабочий вид при запуске QGIS", self.run_vid_pri_zapuske, None)
+        self.vid_start_action.setCheckable(True)
+        self.vid_start_action.setChecked(rabochee_mesto.pri_zapuske())
+
+        # --- цвет окна QGIS (0.18.0): одна тема из списка, «Как в QGIS» — вернуть обычный вид -----------
+        self.tema_gruppa = QActionGroup(self.iface.mainWindow())
+        self.tema_gruppa.setExclusive(True)
+        self.tema_actions = {}
+        vybrana = tema.tema()
+        for key, nazvanie in [(k, "Цвет окна: " + tema.TEMY[k]["nazvanie"]) for k in tema.PORYADOK] + \
+                             [(tema.NET, "Цвет окна: как в QGIS")]:
+            action = self._action(nazvanie, lambda _checked=False, k=key: self.run_tema(k), None,
+                                  "Перекрасить окно QGIS: меню, заголовки панелей, строку состояния и вкладки. "
+                                  "Проекты и данные не меняются; «как в QGIS» возвращает обычный вид")
+            action.setCheckable(True)
+            action.setChecked(key == vybrana)
+            self.tema_gruppa.addAction(action)
+            self.tema_actions[key] = action
+        self.polnoe_action = self._action("Оформление: поля, кнопки, флажки, вкладки", self.run_polnoe, None,
+                                          "Включено — тема меняет и вид самих элементов QGIS (поля ввода, кнопки, "
+                                          "флажки, вкладки, панели инструментов). Выключено — только цвета")
+        self.polnoe_action.setCheckable(True)
+        self.polnoe_action.setChecked(tema.polnoe())
+        self.fon_action = self._action("Фон карты в цвет темы", self.run_fon_karty, None,
+                                       "Светлый зеленоватый фон карты вместо белого. В проекте не сохраняется")
+        self.fon_action.setCheckable(True)
+        self.fon_action.setChecked(tema.fon_karty())
+        tema_spisok = [self.tema_actions[k] for k in (*tema.PORYADOK, tema.NET)]
+
+        # --- разделы: одни и те же для панели «Лесовод» и для меню ----------
+        razdely = [
+            ("Смотреть на карте", [self.chto_zdes_action, self.ploshad_action]),
+            ("Делянки", [a_delyanka]),
+            ("Архив (убрать с карты, не удаляя)", [a_arhiv, self.skryt_action, a_pometit, a_skrytye, a_vernut,
+                                                   self.pryatat_action]),
+            ("Слои Лесовода", [a_kultury, a_del_status, a_del_vid, a_del_gruppa, a_proby, a_sklady, a_dorogi,
+                               a_metki, a_tracks, a_sledy, None, a_reload]),
+            ("Окраска и лесные культуры", [a_okr_vid, a_okr_gruppa, None, a_otmetit]),
+            ("Вид QGIS", [self.vid_action, a_poryadok, self.vid_start_action, None, *tema_spisok, self.polnoe_action,
+                      self.fon_action]),
+            ("Сервер и настройки", [a_publish, a_granicy, a_export, None, a_slushat, a_settings]),
+        ]
+
+        # --- меню Модули -> Лесовод-мост (по разделам) ----------------------
+        self.menu_root = QMenu(MENU, self.iface.mainWindow())
+        self.menu_root.setObjectName("LesovodBridgeMenu")
+        self.iface.pluginMenu().addMenu(self.menu_root)
+        for title, actions in razdely:
+            podmenu = self.menu_root.addMenu(title)
+            for action in actions:
+                if action is None:
+                    podmenu.addSeparator()
+                else:
+                    podmenu.addAction(action)
+
+        # --- панель «Лесовод» справа ----------------------------------------
+        self.panel = panel.LesovodPanel(
+            razdely, self._status_rows,
+            bystrye=[self.chto_zdes_action, self.ploshad_action, None, a_delyanka, a_arhiv, None, a_reload, a_publish],
+            poisk=self.chto_zdes.nayti, glavnye={a_publish}, versiya=panel.versiya_plagina(),
+            parent=self.iface.mainWindow())
+        self.iface.addDockWidget(Qt.RightDockWidgetArea, self.panel)
+        try:
+            self.iface.mainWindow().tabifyDockWidget(self.chto_zdes.dock, self.panel)
+        except Exception:  # noqa: BLE001 — не вышло объединить в вкладки, панель просто будет рядом
+            pass
+        panel_action = self.panel.toggleViewAction()
+        panel_action.setIcon(QIcon(os.path.join(os.path.dirname(__file__), "icon.svg")))
+        panel_action.setText("Панель «Лесовод»")
+        panel_action.setToolTip("Показать / скрыть панель «Лесовод»: все функции плагина по разделам, с подписями")
+
+        # --- панель инструментов: только то, чем пользуются каждый день -----
         self.toolbar = self.iface.addToolBar(MENU)
         self.toolbar.setObjectName("LesovodBridgeToolbar")
         self.toolbar.setToolTip("Лесовод-мост")
 
         self.toolbar.addAction(self.chto_zdes_action)
         self.toolbar.addAction(self.ploshad_action)
-        self.poisk = QLineEdit(self.toolbar)
+        self.poisk = _PoleVvoda(self.toolbar)
         self.poisk.setPlaceholderText("кв выд: 35 12")
         self.poisk.setToolTip("Найти квартал / выдел в слоях Лесовода и ГИСлесхоза: «35 12» или «35» и Enter")
         self.poisk.setClearButtonEnabled(True)
@@ -216,41 +297,32 @@ class LesovodBridgePlugin:
         self.toolbar.addWidget(self.poisk)
         self.toolbar.addSeparator()
 
-        self.toolbar.addAction(a_kultury)
-        self._knopka_s_menyu(a_del_status, [a_del_status, a_del_vid, a_del_gruppa],
-                             "Делянки: щелчок — по статусу работ, стрелка — по виду рубки / виду пользования")
         sloi = QAction(_icon("sloi.svg"), "Слои Лесовода", self.iface.mainWindow())
-        self._knopka_s_menyu(sloi, [a_kultury, a_del_status, a_del_vid, a_del_gruppa, a_proby, a_sklady, a_dorogi, a_metki, a_tracks, a_sledy],
+        self._knopka_s_menyu(sloi, [a_kultury, a_del_status, a_del_vid, a_del_gruppa, a_proby, a_sklady, a_dorogi,
+                                    a_metki, a_tracks, a_sledy],
                              "Слои Лесовода: культуры, делянки, пробы, метки рабочих, обмеры с телефона",
                              QToolButton.InstantPopup)
         self.toolbar.addAction(a_reload)
         self.toolbar.addSeparator()
 
-        self.toolbar.addAction(self.vydel_action)
-        self._knopka_s_menyu(a_delyanka, [a_delyanka, self.tolko_action],
-                             "Выделенные полигоны сделать делянкой (по умолчанию — только в QGIS); "
-                             "стрелка — режим «Только QGIS»")
-        self.toolbar.addAction(a_arhiv)
-        self.toolbar.addAction(a_otmetit)
-        self._knopka_s_menyu(a_pometit, [a_pometit, self.skryt_action, a_skrytye, a_vernut, self.pryatat_action],
-                             "Скрыть выделенные лесосеки с карт / пометить «лесные культуры»; стрелка — скрыть "
-                             "кликом, что не показывать и вернуть скрытое")
-        self.toolbar.addAction(self.skryt_action)
-        self._knopka_s_menyu(a_okr_vid, [a_okr_vid, a_okr_gruppa],
-                             "Раскрасить «Лесосеки» ГИСлесхоза: по виду рубки / по виду пользования")
+        self.toolbar.addAction(a_delyanka)
+        self._knopka_s_menyu(a_arhiv, [a_arhiv, self.skryt_action, a_pometit, a_skrytye, a_vernut,
+                                       self.pryatat_action],
+                             "Архив: щелчок — в архив выделенное / открыть список; стрелка — в архив кликом по "
+                             "лесосеке, вернуть, правила")
         self.toolbar.addSeparator()
 
-        self.toolbar.addAction(a_publish)
-        self.toolbar.addAction(a_granicy)
-        self.toolbar.addAction(a_export)
+        self.toolbar.addAction(panel_action)
+        self._knopka_s_menyu(self.vid_action, [self.vid_action, a_poryadok, self.vid_start_action,
+                                               *tema_spisok, self.polnoe_action, self.fon_action],
+                             "Вид QGIS: щелчок — убрать лишнее / вернуть как было; стрелка — порядок в слоях "
+                             "и цвет окна (тёмно-зелёная и другие темы)")
         self.toolbar.addAction(a_settings)
 
-        a_slushat = self._action("Показывать в QGIS то, что выбрали на сайте", self.run_slushat, None,
-                                 "Кнопка «🗺 Показать в QGIS» у делянки, культур и выдела на сайте приближает "
-                                 "эту карту. Снимите галочку, чтобы сайт не двигал карту")
-        a_slushat.setCheckable(True)
-        a_slushat.setChecked(pokazat_s_saita.vklyucheno())
-        self.slushatel.start()
+        if rabochee_mesto.pri_zapuske():
+            QTimer.singleShot(2000, self._vid_pri_zapuske_primenit)
+        if tema.tema() != tema.NET:
+            QTimer.singleShot(1500, self._tema_primenit)  # QGIS к этому времени дорисовал своё окно
 
         QgsProject.instance().readProject.connect(self._proekt_otkryt)
         self._proekt_otkryt()
@@ -270,12 +342,17 @@ class LesovodBridgePlugin:
             QgsProject.instance().readProject.disconnect(self._proekt_otkryt)
         except (TypeError, RuntimeError):
             pass
-        for action in self.menu_actions:
-            self.iface.removePluginMenu(MENU, action)
-        self.menu_actions = []
-        if self.vydel_tool is not None:
-            self.iface.mapCanvas().unsetMapTool(self.vydel_tool)
-            self.vydel_tool = None
+        try:
+            tema.snyat(self.iface)  # плагин выключен — окно QGIS возвращается как было (выбор темы остаётся)
+        except Exception:  # noqa: BLE001 — выгрузка не должна падать из-за цвета
+            pass
+        if getattr(self, "menu_root", None) is not None:
+            self.iface.pluginMenu().removeAction(self.menu_root.menuAction())
+            self.menu_root = None
+        if getattr(self, "panel", None) is not None:
+            self.iface.removeDockWidget(self.panel)
+            self.panel.deleteLater()
+            self.panel = None
         if self.skryt_tool is not None:
             self.iface.mapCanvas().unsetMapTool(self.skryt_tool)
             self.skryt_tool = None
@@ -306,6 +383,7 @@ class LesovodBridgePlugin:
         dialog = LesovodBridgeSettingsDialog(self.iface.mainWindow())
         if dialog.exec_():
             dialog.save()
+            self._obnovit_panel()
 
     def _read_lesoseki(self):
         """Читает лесосеки из базы ГИСлесхоз (только чтение). Возвращает
@@ -568,110 +646,156 @@ class LesovodBridgePlugin:
         self.iface.messageBar().pushSuccess(
             "Лесовод-мост", f"Отмечено как лесные культуры: {sozdano} уч., {ploshad:.2f} га — видно на сайте и в слое «Лесные культуры по виду»")
 
-    def run_tolko_qgis(self, checked):
-        lokalnye.zapomnit_tolko_qgis(checked)
+    # ------------------------------------------------ панель и «Вид QGIS» (0.17.0) ---
+
+    def _obnovit_panel(self):
+        if getattr(self, "panel", None) is not None:
+            self.panel.obnovit()
+
+    def _est_server(self):
+        values = settings.load()
+        return bool(values["lesovod_base_url"] and values["lesovod_token"])
+
+    def _status_rows(self):
+        """Строки блока «Состояние» на панели: (состояние, текст), состояние — «ok» / «net» / «info»."""
+        values = settings.load()
+        server = self._est_server()
+        baza = all(values[k] for k in ("db_host", "db_name", "db_user", "db_password"))
+        return [
+            ("ok", "Сервер Лесовода подключён") if server
+            else ("net", "Сервер: нет адреса или токена — «Настройки»"),
+            ("ok", "База ГИСлесхоза задана") if baza
+            else ("net", "База ГИСлесхоза не задана (нужна только для публикации и shp)"),
+            ("info", "Отвод делянок — в модуле ГИСлесхоз; сюда они попадают кнопкой «Опубликовать в Лесовод»"),
+        ]
+
+    def run_rabochiy_vid(self, checked):
+        if checked:
+            chislo = rabochee_mesto.primenit(self.iface)
+            if self.toolbar is not None:
+                self.toolbar.setVisible(True)
+            if self.panel is not None:
+                self.panel.show()
+                self.panel.raise_()
+            self.iface.messageBar().pushSuccess(
+                "Лесовод-мост",
+                f"Рабочий вид включён: убрано панелей и меню — {chislo}. Вернуть как было — та же кнопка «Вид QGIS».")
+        else:
+            chislo = rabochee_mesto.vernut(self.iface)
+            self.iface.messageBar().pushInfo("Лесовод-мост", f"Обычный вид QGIS возвращён: показано панелей и меню — {chislo}")
+
+    def _vid_pri_zapuske_primenit(self):
+        if not rabochee_mesto.vklyuchen():
+            rabochee_mesto.primenit(self.iface)
+        self.vid_action.setChecked(True)
+
+    def run_vid_pri_zapuske(self, checked):
+        rabochee_mesto.zapomnit_pri_zapuske(checked)
         self.iface.messageBar().pushInfo(
             "Лесовод-мост",
-            "Режим «Только QGIS»: делянки создаются в слое «Мои делянки (QGIS)», в Лесовод ничего не уходит"
-            if checked else "Режим «Лесовод»: контуры делянок будут отправляться на сервер")
+            "При запуске QGIS рабочий вид будет включаться сам" if checked else "Рабочий вид при запуске включаться не будет")
 
-    def run_arhiv(self):
-        """Окно «Архив делянок» для слоя «Мои делянки (QGIS)»."""
-        try:
-            layer = lokalnye.najti_sloy()
-            if layer is None and lokalnye.est_dannye():
-                layer = lokalnye.sloy_ili_novyy()  # делянки есть в файле профиля, в этом проекте слоя нет
-        except lokalnye.LokalnyeError as exc:
-            QMessageBox.critical(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+    def _akcent_paneli(self, key):
+        """Выделение на панели «Лесовод» — цветом темы окна (для «как в QGIS» — палитра QGIS)."""
+        if self.panel is None:
             return
-        if layer is None:
-            QMessageBox.information(
-                self.iface.mainWindow(), "Лесовод-мост",
-                "Своих делянок пока нет. Создайте их: «Отвести выдел целиком…» (щёлкнуть по выделу) или "
-                "выделите полигон и нажмите «Привязать выбранное к делянке…».")
-            return
-        dialog = lokalnye.ArhivDialog(self.iface.mapCanvas(), layer, self.iface.mainWindow())
-        dialog.exec_()
-        if dialog.izmeneno:
-            lokalnye.obnovit(layer)
+        colors = tema.TEMY.get(key)
+        if colors:
+            self.panel.akcent(colors["akcent"], colors["akcent_text"])
+        else:
+            self.panel.akcent()
 
-    def _privyazat_lokalno(self, layer, features):
-        """Режим «Только QGIS»: выделенные полигоны -> делянки в слое «Мои делянки (QGIS)»."""
-        if lokalnye.eto_lokalnyy(layer):
-            QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост",
-                                    "Это уже ваш слой «Мои делянки (QGIS)». Сделайте активным слой «Выдела» или "
-                                    "«Лесосеки» ГИСлесхоза и выделите там полигон.")
-            return
-        values = settings.load()
-        legendy = okraska.load_legendy()  # встроенный справочник: сервер не нужен
-        stroki = [privyazat_delyanku.stroka_iz_obekta(f, legendy, values["lesnichestvo_num"]) for f in features]
-        vlozhennye = [[] for _ in features]
+    def _tema_primenit(self):
         try:
-            if layer.id() == ploshad_vydela.sloy_vydelov().id():
-                vlozhennye = [vydel_celikom.najti_vlozhennye(layer, f) for f in features]
-        except ploshad_vydela.PloshadError:
-            pass  # слоя «Выдела» нет — вложенные искать негде
-        dialog = privyazat_delyanku.PrivyazkaDialog(stroki, legendy, "", "", self.iface.mainWindow(),
-                                                    vlozhennye=vlozhennye, lokalno=True)
-        if dialog.exec_() != dialog.Accepted:
-            return
-        try:
-            zapisi = []
-            for row, (body, _novaya) in enumerate(dialog.zapisi(layer)):
-                kv, vd = body["kvartal"], body["vydel"]
-                vyrezano = [n["label"] for n in dialog.vlozhennye[row] if n["fid"] in dialog.otmecheno[row]]
-                zapisi.append({
-                    "nazvanie": body.get("nazvanie") or (f"кв. {kv} выд. {vd}" if vd else f"кв. {kv}"),
-                    "kvartal": kv, "vydel": vd,
-                    "lesnichestvo": body.get("lesnichestvo_num") or "",
-                    "nomer": body.get("lesoseka_nomer") or "",
-                    "vid_rubki": body.get("vid_rubki_kod") or "",
-                    "vyrezano": "; ".join(vyrezano),
-                    "geom": body["geometry"],
-                })
-            if dialog.odnoy.isChecked() and len(zapisi) > 1:  # несколько полигонов — одна делянка
-                from qgis.core import QgsGeometry
+            tema.primenit(self.iface)
+            self._akcent_paneli(tema.tema())
+        except Exception as exc:  # noqa: BLE001 — цвет не должен мешать работе QGIS
+            self.iface.messageBar().pushWarning("Лесовод-мост", f"Не удалось применить цвет окна: {exc}")
 
-                zapisi = [{
-                    "nazvanie": zapisi[0]["nazvanie"],
-                    "kvartal": ", ".join(dict.fromkeys(z["kvartal"] for z in zapisi if z["kvartal"])),
-                    "vydel": ", ".join(dict.fromkeys(z["vydel"] for z in zapisi if z["vydel"])),
-                    "lesnichestvo": next((z["lesnichestvo"] for z in zapisi if z["lesnichestvo"]), ""),
-                    "nomer": next((z["nomer"] for z in zapisi if z["nomer"]), ""),
-                    "vid_rubki": next((z["vid_rubki"] for z in zapisi if z["vid_rubki"]), ""),
-                    "vyrezano": "; ".join(z["vyrezano"] for z in zapisi if z["vyrezano"]),
-                    "geom": QgsGeometry.unaryUnion([z["geom"] for z in zapisi]),
-                }]
-            uzhe = {(pometki.norm_id(d["kvartal"]), pometki.norm_id(d["vydel"])): d["nazvanie"]
-                    for d in lokalnye.vse_delyanki() if d["status"] != lokalnye.STATUS_ARHIV}
-            povtory = [f"кв. {z['kvartal']} выд. {z['vydel']} — «{uzhe[(pometki.norm_id(z['kvartal']), pometki.norm_id(z['vydel']))]}»"
-                       for z in zapisi if (pometki.norm_id(z["kvartal"]), pometki.norm_id(z["vydel"])) in uzhe]
-            if povtory and QMessageBox.question(
-                    self.iface.mainWindow(), "Лесовод-мост",
-                    "На этих выделах делянки в QGIS уже есть:\n" + "\n".join(povtory) +
-                    "\n\nСоздать ещё одну? (Старую можно отправить в архив.)",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+    def run_tema(self, key):
+        tema.zapomnit_temu(key)
+        try:
+            if key == tema.NET:
+                tema.snyat(self.iface)
+                self._akcent_paneli(key)
+                self.iface.messageBar().pushInfo("Лесовод-мост", "Цвет окна: как в QGIS")
+            else:
+                tema.primenit(self.iface, key)
+                self._akcent_paneli(key)
+                self.iface.messageBar().pushSuccess(
+                    "Лесовод-мост", f"Цвет окна: {tema.TEMY[key]['nazvanie']}. Вернуть — «Цвет окна: как в QGIS»")
+        except Exception as exc:  # noqa: BLE001
+            self.iface.messageBar().pushWarning("Лесовод-мост", f"Не удалось сменить цвет окна: {exc}")
+
+    def run_polnoe(self, checked):
+        tema.zapomnit_polnoe(checked)
+        if tema.tema() == tema.NET:
+            self.iface.messageBar().pushInfo(
+                "Лесовод-мост", "Выбрано «как в QGIS» — оформление включится вместе с любой цветовой темой окна")
+            return
+        self._tema_primenit()
+
+    def run_fon_karty(self, checked):
+        tema.zapomnit_fon_karty(checked)
+        try:
+            tema.obnovit_fon(self.iface)
+        except Exception as exc:  # noqa: BLE001
+            self.iface.messageBar().pushWarning("Лесовод-мост", f"Не удалось сменить фон карты: {exc}")
+
+    def run_poryadok_sloev(self):
+        itog = rabochee_mesto.uporyadochit_sloi()
+        if not itog:
+            self.iface.messageBar().pushInfo("Лесовод-мост", "Подходящих слоёв для группировки в проекте не нашлось")
+            return
+        if not any(itog.values()):
+            self.iface.messageBar().pushInfo("Лесовод-мост", "Слои уже разложены по группам")
+            return
+        text = ", ".join(f"«{g}»: перенесено {n}" for g, n in itog.items())
+        self.iface.messageBar().pushSuccess("Лесовод-мост", f"Слои разложены по группам — {text}. Сохраните проект")
+
+    # ------------------------------------------------------- единый «Архив» ---
+
+    def run_arhiv_edinyy(self):
+        """Одна кнопка «Архив»: выделенные лесосеки — сразу в архив, иначе — список архива с «Вернуть»."""
+        layer = self.iface.activeLayer()
+        if isinstance(layer, QgsVectorLayer) and layer.selectedFeatureCount():
+            try:
+                istochnik, klyuchi, opisaniya = pometki.vybrannye(layer)
+            except pometki.PometkiError:
+                pass  # выделено не то (не лесосеки) — покажем список архива
+            else:
+                self._arhiv_vydelennyh(layer, istochnik, klyuchi, opisaniya)
                 return
-            itog = lokalnye.dobavit(lokalnye.sloy_ili_novyy(), zapisi)
-        except (otmetit_lk.OtmetkaError, lokalnye.LokalnyeError) as exc:
-            QMessageBox.critical(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+        if not self._est_server():
+            QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост",
+                                    "Не заполнены адрес и токен сервера «Лесовод» — откройте «Настройки».")
             return
-        vsego = sum(ga for _n, ga in itog)
-        self.iface.messageBar().pushSuccess(
-            "Лесовод-мост",
-            f"Создано делянок: {len(itog)}, {vsego:.2f} га — только в QGIS, слой «{lokalnye.TITLE}». "
-            "В Лесовод ничего не отправлено.")
+        self.run_skrytye()
+
+    def _arhiv_vydelennyh(self, layer, istochnik, klyuchi, opisaniya):
+        if not self._est_server():
+            QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост",
+                                    "Не заполнены адрес и токен сервера «Лесовод» — в архив отправлять некуда.\n"
+                                    "Откройте «Лесовод-мост -> Настройки Лесовод-моста…».")
+            return
+        otvet = QMessageBox.question(
+            self.iface.mainWindow(), "Лесовод-мост",
+            f"В архив: {len(klyuchi)} (слой «{layer.name()}»).\n\n"
+            "Они пропадут с карт QGIS и телефона (в телефоне — после «Обновить карту»). Ничего не удаляется, "
+            "вернуть можно в любой момент: «Архив» без выделения — список с кнопкой «Вернуть».",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if otvet != QMessageBox.Yes:
+            return
+        self._skryt_spisok([{"istochnik": istochnik, "klyuch": k, "opisanie": opisaniya[k]} for k in klyuchi])
+        layer.removeSelection()
 
     def run_privyazat_delyanku(self):
-        """Выделенные полигоны -> делянки: в QGIS (по умолчанию) или контуры в «Лесоводе»."""
+        """Выделенные полигоны -> контуры делянок в «Лесоводе» (новая делянка или уже заведённая)."""
         layer = self.iface.activeLayer()
         try:
             features = otmetit_lk.vybrannye(layer)
         except otmetit_lk.OtmetkaError as exc:
             QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост", str(exc))
-            return
-        if lokalnye.tolko_qgis():
-            self._privyazat_lokalno(layer, features)
             return
         values = settings.load()
         if not values["lesovod_base_url"] or not values["lesovod_token"]:
@@ -717,33 +841,6 @@ class LesovodBridgePlugin:
                                 text + ".\n\nПроверьте площадь:\n" + "\n".join(preduprezhdeniya))
         else:
             self.iface.messageBar().pushSuccess("Лесовод-мост", text)
-
-    def run_otvesti_vydel(self, checked=True):
-        """Инструмент «Выдел целиком»: щелчок по выделу -> окно привязки к делянке."""
-        canvas = self.iface.mapCanvas()
-        if not checked:
-            if self.vydel_tool is not None and canvas.mapTool() is self.vydel_tool:
-                canvas.unsetMapTool(self.vydel_tool)
-            return
-        try:
-            ploshad_vydela.sloy_vydelov()
-        except ploshad_vydela.PloshadError as exc:
-            QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост", str(exc))
-            self.vydel_action.setChecked(False)
-            return
-        if self.vydel_tool is None:
-            self.vydel_tool = vydel_celikom.VydelCelikomTool(canvas)
-            self.vydel_tool.setAction(self.vydel_action)
-            self.vydel_tool.vydel_vybran.connect(self._vydel_vybran)
-        canvas.setMapTool(self.vydel_tool)
-        self.iface.messageBar().pushInfo("Лесовод-мост", "Щёлкните по выделу, который нужно отвести целиком")
-
-    def _vydel_vybran(self, layer, feature):
-        layer.removeSelection()
-        layer.selectByIds([feature.id()])
-        self.iface.setActiveLayer(layer)
-        self.run_privyazat_delyanku()
-        layer.removeSelection()
 
     def run_add_lesokultury(self):
         self._add_server_layer("lesokultury", lesnichestvo_num=self._lesnichestvo())
@@ -899,7 +996,7 @@ class LesovodBridgePlugin:
                                    "opisanie": k["opisanie"]} for k in spisok]
         self._obnovit_sloi(tiho=True)
         self._pometki_v_fone(tiho=True)
-        self._pokazat_vernut(f"Скрыто с карт QGIS и телефона: {skryto or len(spisok)}. Ничего не удалено")
+        self._pokazat_vernut(f"В архиве (убрано с карт QGIS и телефона): {skryto or len(spisok)}. Ничего не удалено")
 
     def _pokazat_vernut(self, text):
         bar = self.iface.messageBar()
@@ -929,7 +1026,7 @@ class LesovodBridgePlugin:
         self.poslednee_skrytie = []
         self._obnovit_sloi(tiho=True)
         self._pometki_v_fone(tiho=True)
-        self.iface.messageBar().pushSuccess("Лесовод-мост", "Лесосеки возвращены на карты QGIS и телефона")
+        self.iface.messageBar().pushSuccess("Лесовод-мост", "Лесосеки возвращены из архива на карты QGIS и телефона")
 
     def run_skrytye(self):
         values = settings.load()
@@ -965,3 +1062,5 @@ class LesovodBridgePlugin:
         from qgis.PyQt.QtCore import QTimer
 
         QTimer.singleShot(1500, lambda: self._pometki_v_fone(tiho=True))
+        # после чтения проекта QGIS ставит фон карты из проекта — вернуть цвет темы
+        QTimer.singleShot(800, lambda: tema.obnovit_fon(self.iface) if tema.tema() != tema.NET else None)

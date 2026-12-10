@@ -19,6 +19,11 @@ from qgis.PyQt.QtWidgets import (
 
 from . import exporter
 
+try:  # строка поиска QGIS с крестиком «очистить»
+    from qgis.gui import QgsFilterLineEdit
+except ImportError:  # pragma: no cover
+    QgsFilterLineEdit = QLineEdit
+
 ALL = "— все —"
 
 # (заголовок столбца, ключ в properties лесосеки)
@@ -56,12 +61,14 @@ class ExportDialog(QDialog):
         self.year = self._combo(opts["year"])
         self.cuttingtyp = self._combo(opts["cuttingtyp"])
         self.usetype = self._combo(opts["usetype"])
-        self.kvartaly = QLineEdit()
+        self.kvartaly = QgsFilterLineEdit()
         self.kvartaly.setPlaceholderText("например: 23, 29, 163")
-        self.search = QLineEdit()
+        self.search = QgsFilterLineEdit()
         self.search.setPlaceholderText("№ лесосеки, выдел, ФИО, примечание")
 
         filters = QFormLayout()
+        filters.setHorizontalSpacing(12)
+        filters.setVerticalSpacing(6)
         filters.addRow("Лесничество:", self.lesnichestvo)
         filters.addRow("Кварталы:", self.kvartaly)
         filters.addRow("Год (по дате):", self.year)
@@ -77,6 +84,9 @@ class ExportDialog(QDialog):
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels([c[0] for c in COLUMNS])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -115,6 +125,7 @@ class ExportDialog(QDialog):
         bottom.addWidget(close)
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(8)
         layout.addLayout(filters)
         layout.addLayout(row_buttons)
         layout.addWidget(self.table)
