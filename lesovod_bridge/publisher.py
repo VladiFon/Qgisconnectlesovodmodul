@@ -48,6 +48,7 @@ LEGACY_LAYER_NAMES = ("qgis_lesoseki",)
 _OUR_LAYER_NAMES = (LAYER_NAME,) + LEGACY_LAYER_NAMES
 
 _IMPORT_PATH = "/api/map/import-layer"
+_REPLACE_PATH = "/api/map/import-layer/replace"
 _BATCHES_PATH = "/api/map/import-layers/batches"
 _DELETE_BATCH_PATH = "/api/map/import-layers/{batch_id}"
 _LESNICHESTVA_PATH = "/api/map/lesnichestva"
@@ -275,14 +276,14 @@ def _build_multipart(fields, file_field_name, filename, file_bytes, content_type
     return body, f"multipart/form-data; boundary={boundary}"
 
 
-def _upload(base_url, token, features, lesnichestvo_num):
+def _upload(base_url, token, features, lesnichestvo_num, operation_id):
     geojson_bytes = json.dumps(
         {"type": "FeatureCollection", "features": features},
         ensure_ascii=False,
     ).encode("utf-8")
 
-    query = {"layer_name": LAYER_NAME, "lesnichestvo_num": lesnichestvo_num}
-    url = base_url.rstrip("/") + _IMPORT_PATH + "?" + urlparse.urlencode(query)
+    query = {"layer_name": LAYER_NAME, "lesnichestvo_num": lesnichestvo_num, "operation_id": operation_id}
+    url = base_url.rstrip("/") + _REPLACE_PATH + "?" + urlparse.urlencode(query)
 
     content_type = mimetypes.guess_type("lesoseki.geojson")[0] or "application/geo+json"
     body, multipart_content_type = _build_multipart(
@@ -325,17 +326,14 @@ def publish(base_url, token, features, lesnichestvo_num=None, source_epsg=None):
     for num in groups:
         publishing_names |= num_to_names.get(num, set())
 
-    old = [
-        b for b in _list_batches(base_url, token)
-        if _extract_layer_name(b) in _OUR_LAYER_NAMES
-        and (not (b.get("lesnichestvo") if isinstance(b, dict) else None) or b.get("lesnichestvo") in publishing_names)
-    ]
-    deleted = _delete_batches(base_url, token, old)
-
+    operation_id = uuid.uuid4().hex
     published = {}
-    for num, items in sorted(groups.items()):
-        _upload(base_url, token, items, num)
+    for num, items in groups.items():
+        status = _upload(base_url, token, items, num, operation_id + "-" + str(num))
+        if status == 404:
+            raise PublishError("Сервер не поддерживает безопасную замену слоёв. Обновление остановлено, старые контуры не изменены.")
+        if status < 200 or status >= 300:
+            raise PublishError(f"Сервер не принял новый слой, HTTP {status}. Старые контуры не изменены.")
         published[num] = len(items)
-
-    skipped = [str((f.get("properties") or {}).get("uid")) for f in unknown]
+    deleted = []
     return {"published": published, "deleted": deleted, "skipped": skipped, "lesnichestva": lesnichestva}
