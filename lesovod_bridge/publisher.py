@@ -37,6 +37,7 @@
 """
 
 import json
+import hashlib
 import mimetypes
 import uuid
 from urllib import error as urlerror
@@ -326,7 +327,7 @@ def publish(base_url, token, features, lesnichestvo_num=None, source_epsg=None):
     for num in groups:
         publishing_names |= num_to_names.get(num, set())
 
-    operation_id = uuid.uuid4().hex
+    operation_id = hashlib.sha256(json.dumps(features, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:48]
     published = {}
     for num, items in groups.items():
         status = _upload(base_url, token, items, num, operation_id + "-" + str(num))
