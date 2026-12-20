@@ -1,0 +1,26 @@
+name: Проверка плагина
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m compileall -q lesovod_bridge
+      - run: python -m unittest discover -s tests -v
+      - run: |
+          git archive --format=zip HEAD lesovod_bridge > bridge-check.zip
+          unzip -tq bridge-check.zip
+          unzip -p bridge-check.zip lesovod_bridge/metadata.txt | grep '^version='
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qgis-check
+          path: bridge-check.zip
+          retention-days: 7
