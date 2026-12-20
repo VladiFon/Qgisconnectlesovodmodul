@@ -439,13 +439,23 @@ class LesovodBridgePlugin:
 
     def run_publish(self):
         values = settings.load()
+        try:
+            version = publisher.revision(values["lesovod_base_url"], values["lesovod_token"])
+        except publisher.PublishError as exc:
+            QMessageBox.critical(self.iface.mainWindow(), "Лесовод-мост", str(exc))
+            return
         read = self._read_lesoseki()
         if read is None:
             return
         features, read_errors = read
 
+        if read_errors:
+            QMessageBox.warning(self.iface.mainWindow(), "Лесовод-мост",
+                                "Публикация отменена. Есть непрочитанные контуры.")
+            return
         try:
             result = publisher.publish(
+                expected=version,
                 base_url=values["lesovod_base_url"],
                 token=values["lesovod_token"],
                 features=features,
@@ -459,16 +469,6 @@ class LesovodBridgePlugin:
         names = {num: name for name, num in result["lesnichestva"].items()}
         lines = [f"  {names.get(num, 'лесничество ' + num)}: {count}" for num, count in result["published"].items()]
         message = "Опубликовано лесосек по лесничествам:\n" + "\n".join(lines)
-        if result["deleted"]:
-            message += f"\n\nСтарых пачек слоя удалено: {len(result['deleted'])}."
-        if result["skipped"]:
-            message += (
-                f"\n\nНе удалось определить лесничество у {len(result['skipped'])} лесосек "
-                f"(uid: {', '.join(result['skipped'][:20])}) — они не отправлены. "
-                "Если все лесосеки из одного лесничества, укажите его номер в настройках."
-            )
-        if read_errors:
-            message += "\n\nПропущено строк с нераспознанной геометрией:\n" + "\n".join(read_errors)
         QMessageBox.information(self.iface.mainWindow(), "Лесовод-мост", message)
 
     def run_granicy(self):

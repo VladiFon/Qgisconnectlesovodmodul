@@ -1,55 +1,13 @@
-"""
-Отправка контуров лесосек на сервер «Лесовод».
-
-Реальный контракт взят из выгруженного пользователем openapi.json
-сервера «Лесовод» (эндпоинты приёма слоёв, теги "map"):
-
-- POST /api/map/import-layer — multipart/form-data, поле файла "file"
-  (GeoJSON/Shapefile.zip/экспорт «Лесной страж»), query-параметры
-  layer_name (опц.) и lesnichestvo_num (опц.). Один вызов = один новый
-  batch_id — сервер сам ничего не заменяет по имени слоя.
-- GET /api/map/import-layers/batches — список уже загруженных пачек.
-- DELETE /api/map/import-layers/{batch_id} — убрать пачку целиком.
-
-Требование 3 промпта ("целиком заменяем содержимое одной конкретной
-пачки при каждой публикации, а не накапливаем поверх старого") сервер
-сам не выполняет — он лишь даёт список/удаление по batch_id. Поэтому
-здесь это сделано на стороне плагина: перед загрузкой нового файла
-находим все прежние пачки с layer_name == "qgis_lesoseki" и удаляем их,
-и только потом грузим новую.
-
-Схема ответа GET .../batches в openapi.json не типизирована (FastAPI
-отдаёт произвольный dict/list без pydantic-модели), поэтому имя поля
-идентификатора пачки распознаётся защитно (см. _extract_batch_id) —
-если формат окажется другим, публикация прерывается с понятной
-ошибкой вместо удаления наугад.
-
-Изменения 28.09.2026:
-- Имя слоя теперь «лесосеки_qgis» (кириллица): приложение на телефоне
-  ищет слой лесосек по слову «лесосек», латинское "qgis_lesoseki" версия
-  0.3.0 не находила. Старые пачки "qgis_lesoseki" удаляются при публикации.
-- Лесосеки публикуются отдельной пачкой на каждое лесничество (по полю
-  lesnich_text или num_lch таблицы area) — телефон запрашивает слой своего
-  лесничества, и пачка без лесничества ему не видна. Номер лесничества в
-  настройках плагина теперь необязателен: если он задан, всё уходит в него.
-- Координаты не в градусах (например, UTM 35N) пересчитываются в WGS84
-  по EPSG из настроек.
-"""
-
+"""Безопасная публикация полного набора лесосек за одну транзакцию."""
+import http.client
 import json
-import mimetypes
 import uuid
 from urllib import error as urlerror
-from urllib import parse as urlparse
 from urllib import request as urlrequest
 
 LAYER_NAME = "лесосеки_qgis"
-LEGACY_LAYER_NAMES = ("qgis_lesoseki",)
-_OUR_LAYER_NAMES = (LAYER_NAME,) + LEGACY_LAYER_NAMES
-
-_IMPORT_PATH = "/api/map/import-layer"
-_BATCHES_PATH = "/api/map/import-layers/batches"
-_DELETE_BATCH_PATH = "/api/map/import-layers/{batch_id}"
+_REVISION_PATH = "/api/map/import-layer/revision"
+_REPLACE_PATH = "/api/map/import-layer/replace"
 _LESNICHESTVA_PATH = "/api/map/lesnichestva"
 
 
@@ -77,70 +35,11 @@ def _request(method, url, headers, data=None):
         with urlrequest.urlopen(req, timeout=30) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urlerror.HTTPError as exc:
-        raise PublishError(
-            f"Сервер «Лесовод» ответил ошибкой {exc.code} на {method} {url}: "
-            f"{exc.read().decode('utf-8', errors='replace')}"
-        ) from exc
-    except urlerror.URLError as exc:
-        raise PublishError(f"Не удалось соединиться с сервером «Лесовод»: {exc.reason}") from exc
-
-
-def _extract_batch_id(batch):
-    if isinstance(batch, dict):
-        for key in ("batch_id", "id"):
-            if key in batch and batch[key]:
-                return batch[key]
-    return None
-
-
-def _extract_layer_name(batch):
-    if isinstance(batch, dict):
-        for key in ("layer_name", "name"):
-            if key in batch:
-                return batch[key]
-    return None
-
-
-def _list_batches(base_url, token, lesnichestvo_num=None):
-    query = {}
-    if lesnichestvo_num:
-        query["lesnichestvo_num"] = lesnichestvo_num
-    url = base_url.rstrip("/") + _BATCHES_PATH
-    if query:
-        url += "?" + urlparse.urlencode(query)
-
-    status, text = _request("GET", url, headers=_auth_headers(token))
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise PublishError(f"Не удалось разобрать ответ {_BATCHES_PATH} как JSON: {text[:200]!r}") from exc
-
-    if isinstance(data, dict):
-        for key in ("batches", "items", "results"):
-            if key in data and isinstance(data[key], list):
-                return data[key]
-        raise PublishError(
-            f"Неожиданный формат ответа {_BATCHES_PATH} (dict без списка пачек): {list(data.keys())}"
-        )
-    if isinstance(data, list):
-        return data
-    raise PublishError(f"Неожиданный формат ответа {_BATCHES_PATH}: {type(data)}")
-
-
-def _delete_batches(base_url, token, batches):
-    deleted = []
-    for batch in batches:
-        batch_id = _extract_batch_id(batch)
-        if not batch_id:
-            raise PublishError(
-                "Нашлась старая пачка слоя лесосек, но не удалось определить её batch_id "
-                f"(формат записи: {batch!r}). Публикация остановлена, "
-                "чтобы не удалить не ту пачку по ошибке."
-            )
-        url = base_url.rstrip("/") + _DELETE_BATCH_PATH.format(batch_id=urlparse.quote(str(batch_id), safe=""))
-        _request("DELETE", url, headers=_auth_headers(token))
-        deleted.append(batch_id)
-    return deleted
+        if exc.code in (404, 405) and url.endswith((_REVISION_PATH, _REPLACE_PATH)):
+            raise PublishError("Сервер не поддерживает безопасную замену. Обновите сервер.") from exc
+        if exc.code == 409:
+            raise PublishError("Слои изменены другим пользователем. Сверьте карту перед повтором.") from exc
+        raise PublishError(f"Сервер отклонил запрос (HTTP {exc.code}). Проверьте данные и доступ.") from exc
 
 
 def fetch_lesnichestva(base_url):
@@ -244,98 +143,74 @@ def to_wgs84(features, source_epsg=None):
         from osgeo import ogr
 
         geom = ogr.CreateGeometryFromJson(json.dumps(feature["geometry"]))
-        if geom is None:
-            continue
-        geom.Transform(transforms[epsg])
+        if geom is None or geom.Transform(transforms[epsg]) != 0:
+            raise PublishError("Не удалось преобразовать все контуры.")
         clean["geometry"] = json.loads(geom.ExportToJson())
         out.append(clean)
     return out
 
 
-def _build_multipart(fields, file_field_name, filename, file_bytes, content_type):
-    boundary = uuid.uuid4().hex
-    parts = []
-    for name, value in fields.items():
-        parts.append(
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-            f"{value}\r\n".encode("utf-8")
-        )
-    parts.append(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{file_field_name}"; filename="{filename}"\r\n'
-            f"Content-Type: {content_type}\r\n\r\n"
-        ).encode("utf-8")
-        + file_bytes
-        + b"\r\n"
-    )
-    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(parts)
-    return body, f"multipart/form-data; boundary={boundary}"
+_NETWORK = (OSError, http.client.HTTPException)
 
 
-def _upload(base_url, token, features, lesnichestvo_num):
-    geojson_bytes = json.dumps(
-        {"type": "FeatureCollection", "features": features},
-        ensure_ascii=False,
-    ).encode("utf-8")
-
-    query = {"layer_name": LAYER_NAME, "lesnichestvo_num": lesnichestvo_num}
-    url = base_url.rstrip("/") + _IMPORT_PATH + "?" + urlparse.urlencode(query)
-
-    content_type = mimetypes.guess_type("lesoseki.geojson")[0] or "application/geo+json"
-    body, multipart_content_type = _build_multipart(
-        fields={},
-        file_field_name="file",
-        filename="lesoseki_qgis.geojson",
-        file_bytes=geojson_bytes,
-        content_type=content_type,
-    )
-    headers = _auth_headers(token)
-    headers["Content-Type"] = multipart_content_type
-    status, _text = _request("POST", url, headers=headers, data=body)
-    return status
+def _call(method, url, headers, data=None):
+    try:
+        code, text = _request(method, url, headers, data)
+        if code in (404, 405):
+            raise PublishError("Обновите сервер для безопасной замены.")
+        if code != 200:
+            raise PublishError(f"Нет подтверждения публикации (HTTP {code}). Сверьте карту.")
+        result = json.loads(text)
+        if not isinstance(result, dict):
+            raise ValueError
+        return result
+    except ValueError as exc:
+        raise PublishError("Неожиданный ответ сервера. Сверьте карту.") from exc
 
 
-def publish(base_url, token, features, lesnichestvo_num=None, source_epsg=None):
-    """Полностью заменяет лесосеки из QGIS на сервере «Лесовод»: по одной
-    пачке на лесничество. Старые пачки (и с прежним латинским именем, и
-    без лесничества) удаляются только для тех лесничеств, что публикуются
-    сейчас, — чужие лесничества не трогаются.
-
-    Возвращает dict: published {num: count}, deleted [batch_id], skipped [uid]."""
+def revision(base_url, token):
     if not base_url:
-        raise PublishError("Не задан адрес сервера «Лесовод» (настройки плагина).")
-    _auth_headers(token)  # сразу понятная ошибка, если токена нет
+        raise PublishError("Укажите адрес сервера.")
+    try:
+        reply = _call("GET", base_url.rstrip("/") + _REVISION_PATH, _auth_headers(token))
+    except _NETWORK as exc:
+        raise PublishError("Нет связи с сервером. Отправка не начата.") from exc
+    if reply.get("protocol") != 1 or not reply.get("revision"):
+        raise PublishError("Обновите сервер для безопасной замены.")
+    return reply["revision"]
 
-    features = to_wgs84(features, source_epsg)
-    lesnichestva = fetch_lesnichestva(base_url)
-    groups, unknown = group_by_lesnichestvo(features, lesnichestva, lesnichestvo_num)
-    if not groups:
-        raise PublishError(
-            "Ни у одной лесосеки не удалось определить лесничество (поля lesnich_text / num_lch). "
-            "Укажите номер лесничества в настройках плагина — тогда все лесосеки уйдут в него."
-        )
 
-    num_to_names = {}
-    for name, num in lesnichestva.items():
-        num_to_names.setdefault(num, set()).add(name)
-    publishing_names = set()
-    for num in groups:
-        publishing_names |= num_to_names.get(num, set())
-
-    old = [
-        b for b in _list_batches(base_url, token)
-        if _extract_layer_name(b) in _OUR_LAYER_NAMES
-        and (not (b.get("lesnichestvo") if isinstance(b, dict) else None) or b.get("lesnichestvo") in publishing_names)
-    ]
-    deleted = _delete_batches(base_url, token, old)
-
-    published = {}
-    for num, items in sorted(groups.items()):
-        _upload(base_url, token, items, num)
-        published[num] = len(items)
-
-    skipped = [str((f.get("properties") or {}).get("uid")) for f in unknown]
-    return {"published": published, "deleted": deleted, "skipped": skipped, "lesnichestva": lesnichestva}
+def publish(base_url, token, features, lesnichestvo_num=None, source_epsg=None, expected=None):
+    """Новая команда получает UUID. Повтор при обрыве использует то же тело."""
+    if not features:
+        raise PublishError("Нельзя публиковать пустой набор.")
+    version = expected or revision(base_url, token)
+    try:
+        catalog = fetch_lesnichestva(base_url)
+    except _NETWORK as exc:
+        raise PublishError("Не удалось загрузить справочник лесничеств.") from exc
+    clean = to_wgs84(features, source_epsg)
+    groups, unknown = group_by_lesnichestvo(clean, catalog)
+    if unknown or len(clean) != len(features) or not groups:
+        raise PublishError("Не все контуры распознаны. Проверьте лесничество каждой записи.")
+    if lesnichestvo_num and set(groups) != {str(lesnichestvo_num)}:
+        raise PublishError("Лесничество в настройках отличается от исходных данных.")
+    operation = str(uuid.uuid4())
+    counts = {key: len(items) for key, items in groups.items()}
+    try:
+        body = json.dumps(dict(operation_id=operation, groups=groups, count=len(features),
+                               revision=version), allow_nan=False).encode()
+    except (ValueError, TypeError) as exc:
+        raise PublishError("Не удалось подготовить все записи GeoJSON.") from exc
+    headers = {**_auth_headers(token), "Content-Type": "application/json"}
+    for attempt in range(2):
+        try:
+            reply = _call("POST", base_url.rstrip("/") + _REPLACE_PATH, headers, body)
+            break
+        except _NETWORK as exc:
+            if attempt:
+                raise PublishError("Нет подтверждения после повтора. Сверьте карту перед новой отправкой.") from exc
+    if (reply.get("operation_id") != operation or reply.get("published") != counts
+            or not reply.get("revision")):
+        raise PublishError("Сервер не подтвердил весь набор. Сверьте карту.")
+    return dict(published=counts, deleted=[], skipped=[], lesnichestva=catalog)
